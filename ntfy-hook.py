@@ -106,10 +106,13 @@ def read_hook_context():
 def extract_tool_name(context):
     if context is None:
         return None
-    # Try common payload shapes — exact schema to be verified during testing
-    for key in ("tool_name", "toolName", "tool"):
-        if key in context:
-            return context[key]
+    # The hook context has a "message" field like:
+    #   "Claude needs your permission to use Bash"
+    # Extract the tool name from it.
+    msg = context.get("message", "")
+    prefix = "Claude needs your permission to use "
+    if msg.startswith(prefix):
+        return msg[len(prefix):]
     return None
 
 
@@ -134,6 +137,10 @@ def cmd_notify():
 
     context = read_hook_context()
     tool_name = extract_tool_name(context)
+
+    # Only notify when Claude is blocked on a tool permission prompt
+    if not tool_name:
+        sys.exit(0)
 
     timer = config.get("timer_seconds", 60)
     cleanup_stale_markers(timer * 2)
