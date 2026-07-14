@@ -67,29 +67,42 @@ Read `~/.claude/settings.json`. Check if any hook command already contains
 `ntfy-hook.py`. If found, report hooks are already installed and skip.
 
 If not found, resolve the absolute path to `ntfy-hook.py` (use the path from
-Step 1, NOT `~`). Merge these hooks into the existing settings:
+Step 1, NOT `~`). Merge these five hooks into the existing settings.
 
-Under `"hooks"."Notification"`, add:
+**Why five hooks?** `notify` fires when a permission prompt appears and, after a
+timer, sends the push. It must be cancelled the moment you answer the prompt —
+but answering a permission prompt does *not* fire `UserPromptSubmit` (that only
+fires when you submit a new text message). So the cancel is wired to the events
+that actually mean you responded: `PostToolUse` (you approved and the tool ran)
+and `Stop` (the turn ended — covers denials). `UserPromptSubmit` stays for
+idle-prompt notifications. `PreToolUse` records the tool name so the push can
+say e.g. "Waiting for: Bash" (the tool name is not in the Notification payload).
+
+Under `"hooks"."Notification"`, add (async so the timer doesn't block Claude):
 ```json
 {
   "hooks": [
-    {
-      "type": "command",
-      "command": "python <ABSOLUTE_PATH>/ntfy-hook.py notify",
-      "async": true
-    }
+    { "type": "command", "command": "python <ABSOLUTE_PATH>/ntfy-hook.py notify", "async": true }
   ]
 }
 ```
 
-Under `"hooks"."UserPromptSubmit"`, add:
+Under `"hooks"."PreToolUse"`, add (no matcher = all tools; must be sync so the
+tool name is recorded before the prompt appears):
 ```json
 {
   "hooks": [
-    {
-      "type": "command",
-      "command": "python <ABSOLUTE_PATH>/ntfy-hook.py cancel"
-    }
+    { "type": "command", "command": "python <ABSOLUTE_PATH>/ntfy-hook.py record-tool" }
+  ]
+}
+```
+
+Under each of `"hooks"."PostToolUse"`, `"hooks"."Stop"`, and
+`"hooks"."UserPromptSubmit"`, add:
+```json
+{
+  "hooks": [
+    { "type": "command", "command": "python <ABSOLUTE_PATH>/ntfy-hook.py cancel" }
   ]
 }
 ```
