@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""ntfy-hook.py — Claude Code notification hook for ntfy.sh."""
+"""ntfy-hook.py — Claude Code notification hook for ntfy.sh.
+
+Wiring (see SKILL.md):
+  PreToolUse      -> record-tool  (stash the tool name for labeling)
+  Notification    -> notify       (async; fires only for permission prompts)
+  PostToolUse     -> cancel       (approved tool ran -> user responded)
+  Stop            -> cancel       (turn ended -> covers denials / cleanup)
+  UserPromptSubmit-> cancel       (covers idle-prompt notifications)
+
+State files live in the temp dir, keyed by session_id so cancel reliably
+targets the right pending notification even across concurrent sessions.
+"""
 
 import getpass
 import json
@@ -12,7 +23,7 @@ import urllib.request
 import urllib.error
 
 CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(CONFIG_DIR, "ntfy-config.json")
+CONFIG_FILE = os.environ.get("NTFY_CONFIG") or os.path.join(CONFIG_DIR, "ntfy-config.json")
 
 
 def default_config():
@@ -46,51 +57,6 @@ def ensure_config():
     return config
 
 
-def marker_path():
-    ppid = os.getppid()
-    return os.path.join(tempfile.gettempdir(), f"claude-ntfy-{ppid}.pending")
-
-
-def write_marker():
-    path = marker_path()
-    data = {"pid": os.getpid(), "timestamp": time.time()}
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    return path
-
-
-def read_marker():
-    path = marker_path()
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
-
-
-def remove_marker():
-    path = marker_path()
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-
-
-def cleanup_stale_markers(max_age_seconds):
-    tmpdir = tempfile.gettempdir()
-    now = time.time()
-    for name in os.listdir(tmpdir):
-        if name.startswith("claude-ntfy-") and name.endswith(".pending"):
-            full = os.path.join(tmpdir, name)
-            try:
-                with open(full, encoding="utf-8") as f:
-                    data = json.load(f)
-                if now - data.get("timestamp", 0) > max_age_seconds:
-                    os.remove(full)
-            except (FileNotFoundError, json.JSONDecodeError, OSError):
-                pass
-
-
 def read_hook_context():
     try:
         if sys.stdin.isatty():
@@ -103,17 +69,96 @@ def read_hook_context():
         return None
 
 
+def session_key(context):
+    """Stable per-session key. All hooks in a session share the same
+    session_id, so state written by one hook is found by another. Falls back
+    to the parent PID if session_id is somehow absent."""
+    if context and context.get("session_id"):
+        return str(context["session_id"])
+    return f"ppid-{os.getppid()}"
+
+
+def state_path(kind, key):
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key)
+    return os.path.join(tempfile.gettempdir(), f"claude-ntfy-{safe}.{kind}")
+
+
+# --- pending-notification marker ------------------------------------------
+
+def write_marker(key):
+    path = state_path("pending", key)
+    data = {"pid": os.getpid(), "timestamp": time.time()}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    return path
+
+
+def read_marker(key):
+    try:
+        with open(state_path("pending", key), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def remove_marker(key):
+    try:
+        os.remove(state_path("pending", key))
+    except FileNotFoundError:
+        pass
+
+
+def cleanup_stale(max_age_seconds):
+    tmpdir = tempfile.gettempdir()
+    now = time.time()
+    for name in os.listdir(tmpdir):
+        if not name.startswith("claude-ntfy-"):
+            continue
+        full = os.path.join(tmpdir, name)
+        try:
+            if now - os.path.getmtime(full) > max_age_seconds:
+                os.remove(full)
+        except OSError:
+            pass
+
+
+# --- tool-name stash (written by PreToolUse, read by notify) ---------------
+
+def write_lasttool(key, tool):
+    try:
+        with open(state_path("lasttool", key), "w", encoding="utf-8") as f:
+            f.write(str(tool))
+    except OSError:
+        pass
+
+
+def read_lasttool(key):
+    try:
+        with open(state_path("lasttool", key), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except (FileNotFoundError, OSError):
+        return None
+
+
 def extract_tool_name(context):
     if context is None:
         return None
-    # The hook context has a "message" field like:
-    #   "Claude needs your permission to use Bash"
-    # Extract the tool name from it.
-    msg = context.get("message", "")
-    prefix = "Claude needs your permission to use "
-    if msg.startswith(prefix):
-        return msg[len(prefix):]
+    for k in ("tool_name", "toolName", "tool"):
+        val = context.get(k)
+        if val:
+            return str(val)
     return None
+
+
+# --- notification sending --------------------------------------------------
+
+def build_message(context, tool_name):
+    hostname = platform.node().split(".")[0]
+    cwd = (context or {}).get("cwd") or os.getcwd()
+    project = os.path.basename(cwd.rstrip("/")) or cwd
+    title = f"Claude Code [{hostname} :: {project}]"
+    body = f"Waiting for: {tool_name}" if tool_name else "Claude is waiting for your response"
+    return title, body
 
 
 def send_notification(config, title, body):
@@ -130,61 +175,55 @@ def send_notification(config, title, body):
         return False
 
 
+# --- commands --------------------------------------------------------------
+
+def cmd_record_tool():
+    context = read_hook_context()
+    tool = extract_tool_name(context)
+    if tool:
+        write_lasttool(session_key(context), tool)
+
+
 def cmd_notify():
     config = ensure_config()
     if not config.get("enabled", True):
-        sys.exit(0)
+        return
 
     context = read_hook_context()
-    tool_name = extract_tool_name(context)
+    # Only notify when Claude is blocked on a tool permission prompt.
+    if not context or context.get("notification_type") != "permission_prompt":
+        return
 
-    # Only notify when Claude is blocked on a tool permission prompt
-    if not tool_name:
-        sys.exit(0)
+    key = session_key(context)
+    tool_name = read_lasttool(key)
 
     timer = config.get("timer_seconds", 60)
-    cleanup_stale_markers(timer * 2)
-    write_marker()
+    cleanup_stale(timer * 2)
+    write_marker(key)
 
     time.sleep(timer)
 
-    marker = read_marker()
+    marker = read_marker(key)
     if marker is None or marker.get("pid") != os.getpid():
-        sys.exit(0)
+        return  # cancelled, or superseded by a newer prompt
 
-    remove_marker()
-
-    hostname = platform.node().split(".")[0]
-    project = os.path.basename(os.getcwd())
-    title = f"Claude Code [{hostname} :: {project}]"
-    body = f"Waiting for: {tool_name}" if tool_name else "Waiting for: your response"
-
+    remove_marker(key)
+    title, body = build_message(context, tool_name)
     send_notification(config, title, body)
 
 
 def cmd_cancel():
-    path = marker_path()
-    if os.path.exists(path):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+    context = read_hook_context()
+    if context and context.get("session_id"):
+        remove_marker(session_key(context))
     else:
-        # PPID may differ — remove all pending markers as fallback
-        tmpdir = tempfile.gettempdir()
-        for name in os.listdir(tmpdir):
-            if name.startswith("claude-ntfy-") and name.endswith(".pending"):
-                try:
-                    os.remove(os.path.join(tmpdir, name))
-                except FileNotFoundError:
-                    pass
+        # No session id in payload — best effort by parent PID.
+        remove_marker(f"ppid-{os.getppid()}")
 
 
 def cmd_test():
     config = ensure_config()
-    hostname = platform.node().split(".")[0]
-    project = os.path.basename(os.getcwd())
-    title = f"Claude Code [{hostname} :: {project}]"
+    title, _ = build_message(None, None)
     body = "Test notification — ntfy is working!"
     ok = send_notification(config, title, body)
     if ok:
@@ -196,7 +235,7 @@ def cmd_test():
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: ntfy-hook.py <notify|cancel|test>", file=sys.stderr)
+        print("Usage: ntfy-hook.py <notify|cancel|record-tool|test>", file=sys.stderr)
         sys.exit(1)
 
     command = sys.argv[1]
@@ -204,6 +243,8 @@ def main():
         cmd_notify()
     elif command == "cancel":
         cmd_cancel()
+    elif command == "record-tool":
+        cmd_record_tool()
     elif command == "test":
         cmd_test()
     else:

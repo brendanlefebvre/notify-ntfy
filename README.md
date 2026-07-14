@@ -53,10 +53,17 @@ Config is stored at `~/.claude/skills/notify-ntfy/ntfy-config.json`:
 
 ## How it works
 
-Two Claude Code hooks power the notifications:
+Five Claude Code hooks power the notifications, all calling `ntfy-hook.py`:
 
-1. **Notification hook** (async) — starts a timer; if not cancelled, sends a
-   push notification via ntfy.sh
-2. **UserPromptSubmit hook** — cancels any pending timer when you respond
+1. **Notification hook** (async) — when a permission prompt appears, starts a
+   timer; if still pending when it expires, sends a push via ntfy.sh
+2. **PreToolUse hook** — records the tool name so the push can say
+   "Waiting for: Bash" (the tool name isn't in the Notification payload)
+3. **PostToolUse hook** — cancels the pending timer once you approve a tool
+4. **Stop hook** — cancels on turn end (covers denials and cleanup)
+5. **UserPromptSubmit hook** — cancels for idle-prompt notifications
 
-The hooks call `ntfy-hook.py` which manages the timer, config, and sending.
+Answering a permission prompt does **not** fire `UserPromptSubmit` (that only
+fires when you submit a new text message), which is why cancellation is wired to
+`PostToolUse`/`Stop` instead. Pending timers are keyed by `session_id` so
+concurrent sessions don't cancel each other.
