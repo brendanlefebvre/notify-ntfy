@@ -16,8 +16,9 @@ _spec = importlib.util.spec_from_file_location(
 hook = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hook)
 
-SESSION = "test-session-abc123"
-OTHER = "test-session-zzz999"
+# Namespace by PID so concurrent test processes don't share temp files.
+SESSION = f"test-session-{os.getpid()}-primary"
+OTHER = f"test-session-{os.getpid()}-other"
 
 _sent = []
 _failures = []

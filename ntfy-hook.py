@@ -198,9 +198,16 @@ def cmd_notify():
     tool_name = read_lasttool(key)
 
     timer = config.get("timer_seconds", 60)
+    if isinstance(timer, bool) or not isinstance(timer, (int, float)) or timer < 0:
+        print(f"ntfy: invalid timer_seconds ({timer!r}); using 60", file=sys.stderr)
+        timer = 60
     cleanup_stale(timer * 2)
     write_marker(key)
 
+    # The approval-path cancel is PostToolUse, which fires only after the tool
+    # finishes. A tool that runs longer than `timer` can therefore still yield
+    # one spurious notification. PreToolUse can't help — it fires *before* the
+    # permission prompt (we use it for record-tool). Rare with typical timers.
     time.sleep(timer)
 
     marker = read_marker(key)
